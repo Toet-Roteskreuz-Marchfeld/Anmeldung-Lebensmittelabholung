@@ -6,18 +6,18 @@ Datenbank gespeichert werden (kostenloser Tarif, EU-Hosting möglich) –
 dadurch sehen alle Familien und der Admin dieselben Daten, geräte- und
 browserübergreifend.
 
-- Jede Familie bekommt jeden Montag um 9 Uhr (Europe/Vienna) automatisch eine
+- Jede Familie bekommt jeden Montag um 9:30 Uhr (Winterzeit 8:30 Uhr) automatisch eine
   E-Mail (deutsch, ukrainisch, kroatisch/serbisch) mit einem persönlichen
   Link – ein Klick auf "Ja" oder "Nein" genügt, ein Login ist nicht nötig
 - Admin-Bereich mit echtem Login (Supabase Auth), inkl. Klientenverwaltung
   (Name, Telefon, E-Mail, Haushaltsdaten, K-Nr., EAN, Gruppe) und Druck der
   Familienkarte (A6, zweiseitig mit Schnittmarken, EAN als Strichcode)
-- Listen-Betrachter bekommen samstags um 9 Uhr einen personalisierten, 14 Tage
+- Listen-Betrachter bekommen samstags um 9:30 Uhr (Winterzeit 8:30 Uhr) einen personalisierten, 14 Tage
   gültigen Link auf die druckbare Ausgabeliste (kein Login/Passwort nötig);
   angemeldete Admins sehen dieselbe Liste direkt, ganz ohne Link/Token. Die Liste zeigt in Tabs die aktuelle und die drei
   vorigen Perioden; die Druckansicht zeigt die drei Gruppen nebeneinander
 - Ergebnisse werden automatisch nach der aktuellen Ausgabeperiode gefiltert
-- Samstags um 9 Uhr bekommt der Organisator automatisch eine
+- Samstags um 9:30 Uhr (Winterzeit 8:30 Uhr) bekommt der Organisator automatisch eine
   Zusammenfassung per E-Mail (Zusagen/Absagen/offene Antworten)
 
 ## Dateien
@@ -32,8 +32,8 @@ browserübergreifend.
 - `shared.js` – gemeinsame Logik für alle Seiten (Supabase-Client, Perioden-Berechnung, Login-Helfer)
 - `supabase-config.js` – Zugangsdaten zum eigenen Supabase-Projekt (URL + anon-Key)
 - `.mcp.json` – optional: Supabase-MCP-Server für Claude Code (auf dieses Projekt beschränkt und schreibgeschützt; enthält keine Zugangsdaten, die Anmeldung läuft per Supabase-Login im Browser)
-- `supabase/functions/send-weekly-invites` – Edge Function: verschickt montags 9 Uhr die personalisierten Einladungs-Mails
-- `supabase/functions/send-summary` – Edge Function: verschickt samstags 9 Uhr die Zusammenfassung an die Organisatoren und die Listen-Links
+- `supabase/functions/send-weekly-invites` – Edge Function: verschickt montags 9:30 Uhr die personalisierten Einladungs-Mails
+- `supabase/functions/send-summary` – Edge Function: verschickt samstags 9:30 Uhr die Zusammenfassung an die Organisatoren und die Listen-Links
 
 ## Supabase-Setup (einmalig)
 
@@ -479,16 +479,16 @@ werden.
    select vault.create_secret('DEIN-SERVICE-ROLE-KEY', 'service_role_key');
 
    -- pg_cron rechnet ausschließlich in UTC und kennt keine Sommer-/
-   -- Winterzeit-Umstellung. Deshalb laufen beide Jobs zu den zwei möglichen
-   -- UTC-Zeiten (07:00 und 08:00); die Edge Functions verschicken nur, wenn
-   -- es in Europe/Vienna gerade 9 Uhr ist (der andere Aufruf tut nichts).
-   -- Bei bestehenden Jobs zuerst `select cron.unschedule('send-weekly-invites');`
-   -- bzw. `... 'send-summary'` ausführen.
+   -- Winterzeit-Umstellung. Beide Jobs laufen bewusst einmal fest um
+   -- 07:30 UTC, die Mails kommen also im Sommer um 9:30 Uhr und im Winter
+   -- um 8:30 Uhr Wiener Zeit an.
+   -- Bei bestehenden Jobs den Zeitplan stattdessen ändern, z. B.
+   -- `select cron.alter_job((select jobid from cron.job where jobname = 'send-summary'), schedule := '30 7 * * 6');`
 
-   -- Montag 09:00 Uhr Wiener Zeit.
+   -- Montag 07:30 UTC.
    select cron.schedule(
      'send-weekly-invites',
-     '0 7,8 * * 1',
+     '30 7 * * 1',
      $$
      select net.http_post(
        url := 'https://DEIN-PROJEKT-REF.functions.supabase.co/send-weekly-invites',
@@ -504,10 +504,10 @@ werden.
      $$
    );
 
-   -- Samstag 09:00 Uhr Wiener Zeit.
+   -- Samstag 07:30 UTC.
    select cron.schedule(
      'send-summary',
-     '0 7,8 * * 6',
+     '30 7 * * 6',
      $$
      select net.http_post(
        url := 'https://DEIN-PROJEKT-REF.functions.supabase.co/send-summary',
@@ -523,11 +523,11 @@ werden.
      $$
    );
    ```
-5. Testen, ohne auf den Cron zu warten - außerhalb von 9 Uhr Wiener Zeit
-   antworten die Functions mit `skipped`. Mit angehängtem `?force=1` und dem
-   `service_role`-Key als Bearer-Token wird trotzdem verschickt. Beispiel
-   per curl (aus `supabase-config.js` bzw. Settings → API; Projekt-Ref
-   wie in Schritt 4):
+5. Testen, ohne auf den Cron zu warten - die Functions verschicken bei jedem
+   Aufruf sofort, verlangen dafür aber ein Token mit der Rolle `service_role`
+   (mit dem öffentlichen `anon`-Key antworten sie mit `403`). Achtung: Das
+   verschickt echte Mails an alle aktiven Klienten bzw. Empfänger. Beispiel
+   per curl (Key aus Settings → API, Projekt-Ref wie in Schritt 4):
 
    ```bash
    curl -i --request POST 'https://DEIN-PROJEKT-REF.functions.supabase.co/send-weekly-invites' \
@@ -616,7 +616,7 @@ kein Problem – die zeitlich neueste zählt (`current_attendance_base`/
 gelöscht, sondern bleiben unverändert in der Datenbank erhalten.
 
 Ausgelöst wird eine Periode durch die Edge Function `send-weekly-invites`
-(montags 9 Uhr per `pg_cron`), die für jeden aktiven Klienten mit E-Mail-Adresse
+(montags 9:30 Uhr, im Winter 8:30 Uhr, per `pg_cron`), die für jeden aktiven Klienten mit E-Mail-Adresse
 eine neue `invites`-Zeile mit einem frischen Token anlegt (status `offen`)
 und einen Link mit genau diesem Token schickt. Ein Klick auf "Ja" oder
 "Nein" ruft `antwort.html` auf, das den Token gegen

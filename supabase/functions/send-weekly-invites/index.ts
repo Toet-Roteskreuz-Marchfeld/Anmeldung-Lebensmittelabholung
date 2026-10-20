@@ -1,7 +1,7 @@
 // Wird montags per pg_cron aufgerufen (siehe README, Abschnitt
-// "Automatisierung") und verschickt nur, wenn es in Wien gerade 9 Uhr ist
-// (pg_cron läuft in UTC und startet deshalb um 07:00 und 08:00 UTC; je nach
-// Sommer-/Winterzeit passt genau einer der beiden Aufrufe). Legt für jeden aktiven Klienten mit E-Mail-Adresse
+// "Automatisierung"). pg_cron läuft in UTC; der Aufruf um 07:30 UTC kommt
+// bewusst ohne Sommer-/Winterzeit-Ausgleich an: um 9:30 Uhr im Sommer und
+// um 8:30 Uhr im Winter. Legt für jeden aktiven Klienten mit E-Mail-Adresse
 // eine neue "invites"-Zeile mit einem frischen Token an (status 'offen')
 // und schickt einen personalisierten Link mit genau diesem Token - je
 // einen zum direkten Zusagen und einen zum direkten Absagen. Ein älterer
@@ -97,10 +97,10 @@ const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY);
 
 // Kurzzeitige Fehler (z. B. "JWT issued at future" durch eine minimale
 // Zeitabweichung zwischen Supabase-Servern) würden sonst die ganze Woche
-// kosten: der zweite Cron-Lauf um 08:00 UTC verschickt nie, weil es dann in
-// Wien nicht mehr 9 Uhr ist. Bewusst eigenständig kopiert (wie die
-// Perioden-Funktionen), damit die Function ohne gemeinsame Datei im
-// Dashboard-Editor anlegbar bleibt.
+// kosten: es gibt pro Woche nur einen Cron-Lauf, der den Versand nicht
+// nachholt. Bewusst eigenständig kopiert (wie die Perioden-Funktionen),
+// damit die Function ohne gemeinsame Datei im Dashboard-Editor anlegbar
+// bleibt.
 async function withRetry<T extends { error: unknown }>(
   label: string,
   run: () => PromiseLike<T>,
@@ -251,13 +251,11 @@ async function inviteClient(client: Client, abholzeiten: Map<number, string>): P
   return sendInvite(client, invite.token, client.gruppe ? (abholzeiten.get(client.gruppe) ?? null) : null);
 }
 
-const SEND_HOUR_VIENNA = 9;
-
-// Für ?force=1: Das Gateway hat die Signatur des Bearer-Tokens bereits
-// geprüft (verify_jwt ist aktiv), hier genügt daher die Rolle im Token. Ein
-// Vergleich mit SUPABASE_SERVICE_ROLE_KEY würde nie passen: das ist inzwischen
-// ein neuer "sb_secret_..."-Key, während der Cron den klassischen
-// service_role-JWT aus dem Vault sendet.
+// Das Gateway hat die Signatur des Bearer-Tokens bereits geprüft (verify_jwt
+// ist aktiv), hier genügt daher die Rolle im Token. Ein Vergleich mit
+// SUPABASE_SERVICE_ROLE_KEY würde nie passen: das ist inzwischen ein neuer
+// "sb_secret_..."-Key, während der Cron den klassischen service_role-JWT aus
+// dem Vault sendet.
 function isServiceRoleRequest(req: Request): boolean {
   const payload = req.headers.get('Authorization')?.replace(/^Bearer /, '').split('.')[1];
 
@@ -275,12 +273,12 @@ function isServiceRoleRequest(req: Request): boolean {
 }
 
 Deno.serve(async (req) => {
-  // Nur um 9 Uhr Wiener Zeit verschicken (siehe Kopfkommentar). Zum Testen
-  // außerhalb dieser Zeit: ?force=1 mit dem service_role-Key als Bearer-Token.
-  const forced = new URL(req.url).searchParams.get('force') === '1' && isServiceRoleRequest(req);
-
-  if (!forced && getViennaParts().hour !== SEND_HOUR_VIENNA) {
-    return new Response(JSON.stringify({ skipped: 'not 09:00 Europe/Vienna' }), {
+  // Nur der Cron (service_role-Token aus dem Vault) darf den Versand
+  // auslösen. Der anon-Key ist öffentlich und käme durch verify_jwt: ohne
+  // diese Prüfung könnte jeder damit Mails an alle Klienten auslösen.
+  if (!isServiceRoleRequest(req)) {
+    return new Response(JSON.stringify({ error: 'forbidden' }), {
+      status: 403,
       headers: { 'Content-Type': 'application/json' }
     });
   }

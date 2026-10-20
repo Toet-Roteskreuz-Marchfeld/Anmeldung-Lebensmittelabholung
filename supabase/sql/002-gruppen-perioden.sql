@@ -160,13 +160,12 @@ $$;
 revoke all on function public.get_print_list(integer, uuid) from public;
 grant execute on function public.get_print_list(integer, uuid) to anon, authenticated;
 
--- 5) pg_cron: Einladung Montag 09:00, Zusammenfassung Samstag 09:00
--- (jeweils Europe/Vienna). pg_cron kennt nur UTC, deshalb läuft der Job zu
--- beiden möglichen UTC-Zeiten (07:00 und 08:00); die Edge Functions
--- verschicken nur, wenn es in Wien gerade 9 Uhr ist. Bestehende Jobs
--- ersetzen (URL/Projekt-Ref wie im README einsetzen):
+-- 5) pg_cron: Einladung Montag, Zusammenfassung Samstag, jeweils einmal
+-- um 07:30 UTC. pg_cron kennt nur UTC und die Mails kommen bewusst ohne
+-- Sommer-/Winterzeit-Ausgleich an (9:30 Uhr im Sommer, 8:30 Uhr im Winter,
+-- Wiener Zeit). Bestehende Jobs ersetzen (URL/Projekt-Ref wie im README):
 --
 --   select cron.unschedule('send-weekly-invites');
 --   select cron.unschedule('send-summary');
 --   -- danach beide neu anlegen, siehe README Abschnitt "Automatisierung",
---   -- Schritt 4 (Zeitplan '0 7,8 * * 1' bzw. '0 7,8 * * 6').
+--   -- Schritt 4 (Zeitplan '30 7 * * 1' bzw. '30 7 * * 6').
