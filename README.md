@@ -31,6 +31,7 @@ browserübergreifend.
 - `styles.css` – Layout und Design
 - `shared.js` – gemeinsame Logik für alle Seiten (Supabase-Client, Perioden-Berechnung, Login-Helfer)
 - `supabase-config.js` – Zugangsdaten zum eigenen Supabase-Projekt (URL + anon-Key)
+- `.mcp.json` – optional: Supabase-MCP-Server für Claude Code (auf dieses Projekt beschränkt und schreibgeschützt; enthält keine Zugangsdaten, die Anmeldung läuft per Supabase-Login im Browser)
 - `supabase/functions/send-weekly-invites` – Edge Function: verschickt montags 9 Uhr die personalisierten Einladungs-Mails
 - `supabase/functions/send-summary` – Edge Function: verschickt samstags 9 Uhr die Zusammenfassung an die Organisatoren und die Listen-Links
 
