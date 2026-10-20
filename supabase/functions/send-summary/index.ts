@@ -107,8 +107,8 @@ const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY);
 async function withRetry<T extends { error: unknown }>(
   label: string,
   run: () => PromiseLike<T>,
-  attempts = 3,
-  delayMs = 2000
+  attempts = 5,
+  delayMs = 1000
 ): Promise<T> {
   let result = await run();
 
@@ -277,12 +277,31 @@ function renderKommtTable(rows: ClientRow[]) {
 
 const SEND_HOUR_VIENNA = 9;
 
+// Für ?force=1: Das Gateway hat die Signatur des Bearer-Tokens bereits
+// geprüft (verify_jwt ist aktiv), hier genügt daher die Rolle im Token. Ein
+// Vergleich mit SUPABASE_SERVICE_ROLE_KEY würde nie passen: das ist inzwischen
+// ein neuer "sb_secret_..."-Key, während der Cron den klassischen
+// service_role-JWT aus dem Vault sendet.
+function isServiceRoleRequest(req: Request): boolean {
+  const payload = req.headers.get('Authorization')?.replace(/^Bearer /, '').split('.')[1];
+
+  if (!payload) {
+    return false;
+  }
+
+  try {
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
+    return JSON.parse(json).role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+
 Deno.serve(async (req) => {
   // Nur um 9 Uhr Wiener Zeit verschicken (siehe Kopfkommentar). Zum Testen
   // außerhalb dieser Zeit: ?force=1 mit dem service_role-Key als Bearer-Token.
-  const forced =
-    new URL(req.url).searchParams.get('force') === '1' &&
-    req.headers.get('Authorization') === `Bearer ${SERVICE_ROLE_KEY}`;
+  const forced = new URL(req.url).searchParams.get('force') === '1' && isServiceRoleRequest(req);
 
   if (!forced && getViennaParts().hour !== SEND_HOUR_VIENNA) {
     return new Response(JSON.stringify({ skipped: 'not 09:00 Europe/Vienna' }), {
