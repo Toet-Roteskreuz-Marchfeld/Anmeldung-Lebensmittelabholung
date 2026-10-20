@@ -95,6 +95,99 @@ const FROM_EMAIL = Deno.env.get('FROM_EMAIL') ?? 'onboarding@resend.dev';
 
 const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY);
 
+// Kurzzeitige Fehler (z. B. "JWT issued at future" durch eine minimale
+// Zeitabweichung zwischen Supabase-Servern) würden sonst die ganze Woche
+// kosten: der zweite Cron-Lauf um 08:00 UTC verschickt nie, weil es dann in
+// Wien nicht mehr 9 Uhr ist. Bewusst eigenständig kopiert (wie die
+// Perioden-Funktionen), damit die Function ohne gemeinsame Datei im
+// Dashboard-Editor anlegbar bleibt.
+async function withRetry<T extends { error: unknown }>(
+  label: string,
+  run: () => PromiseLike<T>,
+  attempts = 3,
+  delayMs = 2000
+): Promise<T> {
+  let result = await run();
+
+  for (let attempt = 2; result.error && attempt <= attempts; attempt++) {
+    console.warn(`${label}: Fehler, neuer Versuch ${attempt}/${attempts}:`, result.error);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await run();
+  }
+
+  return result;
+}
+
+// Resend begrenzt die Anfragen pro Sekunde (je nach Tarif ca. 2-5) und lehnt
+// darüber mit 429 ab. Deshalb gehen die Mails nacheinander mit kurzer Pause
+// raus (Aufrufer warten jeweils auf sendMail), und eine abgelehnte Mail wird
+// wiederholt. Bewusst eigenständig kopiert (wie withRetry).
+const MAIL_PAUSE_MS = 600;
+const MAIL_ATTEMPTS = 4;
+let lastMailAt = 0;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendMail(to: string, subject: string, html: string): Promise<boolean> {
+  // Gleicher Schlüssel für alle Versuche dieser Mail: kam ein Versuch trotz
+  // Fehlermeldung doch an, verschickt Resend sie kein zweites Mal.
+  const idempotencyKey = crypto.randomUUID();
+
+  for (let attempt = 1; attempt <= MAIL_ATTEMPTS; attempt++) {
+    const wait = lastMailAt + MAIL_PAUSE_MS - Date.now();
+    if (wait > 0) {
+      await sleep(wait);
+    }
+    lastMailAt = Date.now();
+
+    let retryDelayMs = attempt * 1000;
+
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${RESEND_API_KEY}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey
+        },
+        body: JSON.stringify({ from: FROM_EMAIL, to: [to], subject, html })
+      });
+
+      if (response.ok) {
+        return true;
+      }
+
+      // 429 (Rate-Limit) und 5xx (Problem bei Resend) gehen beim nächsten
+      // Versuch oft durch; alles andere (ungültige Adresse, nicht
+      // verifizierte Domain, ...) ändert sich durch Wiederholen nicht.
+      const retryable = response.status === 429 || response.status >= 500;
+      console.error(
+        `Resend-Fehler für ${to} (Versuch ${attempt}/${MAIL_ATTEMPTS}, HTTP ${response.status}):`,
+        await response.text()
+      );
+
+      if (!retryable) {
+        return false;
+      }
+
+      const retryAfterSeconds = Number(response.headers.get('retry-after'));
+      if (retryAfterSeconds > 0) {
+        retryDelayMs = Math.min(retryAfterSeconds * 1000, 10000);
+      }
+    } catch (error) {
+      console.error(`Resend nicht erreichbar für ${to} (Versuch ${attempt}/${MAIL_ATTEMPTS}):`, error);
+    }
+
+    if (attempt < MAIL_ATTEMPTS) {
+      await sleep(retryDelayMs);
+    }
+  }
+
+  return false;
+}
+
 interface Client {
   nummer: number;
   name: string;
@@ -102,7 +195,7 @@ interface Client {
   gruppe: number | null;
 }
 
-async function sendInvite(client: Client, token: string, abholzeit: string | null) {
+async function sendInvite(client: Client, token: string, abholzeit: string | null): Promise<boolean> {
   const link = (wahl: 'ja' | 'nein') => `${SITE_URL}/antwort.html?token=${token}&wahl=${wahl}`;
   const de = formatPeriodLabel(new Date(), 'de-DE');
   const uk = formatPeriodLabel(new Date(), 'uk-UA');
@@ -142,38 +235,20 @@ async function sendInvite(client: Client, token: string, abholzeit: string | nul
     </div>
   `;
 
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${RESEND_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      from: FROM_EMAIL,
-      to: [client.email],
-      subject: `Tafel Marchfeld ${de} · ${uk} · ${hr}`,
-      html
-    })
-  });
-
-  if (!response.ok) {
-    console.error(`Resend-Fehler für ${client.email}:`, await response.text());
-  }
+  return sendMail(client.email, `Tafel Marchfeld ${de} · ${uk} · ${hr}`, html);
 }
 
-async function inviteClient(client: Client, abholzeiten: Map<number, string>) {
-  const { data: invite, error } = await supabase
-    .from('invites')
-    .insert({ family_number: client.nummer })
-    .select('token')
-    .single();
+async function inviteClient(client: Client, abholzeiten: Map<number, string>): Promise<boolean> {
+  const { data: invite, error } = await withRetry(`Einladung Familie ${client.nummer}`, () =>
+    supabase.from('invites').insert({ family_number: client.nummer }).select('token').single()
+  );
 
   if (error || !invite) {
     console.error(`Konnte keine Einladung für Familie ${client.nummer} anlegen:`, error);
-    return;
+    return false;
   }
 
-  await sendInvite(client, invite.token, client.gruppe ? (abholzeiten.get(client.gruppe) ?? null) : null);
+  return sendInvite(client, invite.token, client.gruppe ? (abholzeiten.get(client.gruppe) ?? null) : null);
 }
 
 const SEND_HOUR_VIENNA = 9;
@@ -192,12 +267,14 @@ Deno.serve(async (req) => {
   }
 
   const [{ data: clients, error }, { data: gruppen, error: gruppenError }] = await Promise.all([
-    supabase
-      .from('clients')
-      .select('nummer, name, email, gruppe')
-      .eq('aktiv', true)
-      .not('email', 'is', null),
-    supabase.from('gruppen').select('nummer, abholzeit')
+    withRetry('Klienten laden', () =>
+      supabase
+        .from('clients')
+        .select('nummer, name, email, gruppe')
+        .eq('aktiv', true)
+        .not('email', 'is', null)
+    ),
+    withRetry('Gruppen laden', () => supabase.from('gruppen').select('nummer, abholzeit'))
   ]);
 
   if (error || gruppenError) {
@@ -212,9 +289,20 @@ Deno.serve(async (req) => {
     (gruppen ?? []).map((g) => [g.nummer, String(g.abholzeit).slice(0, 5)])
   );
 
-  await Promise.all((clients ?? []).map((c) => inviteClient(c as Client, abholzeiten)));
+  // Bewusst nacheinander statt parallel (siehe sendMail).
+  const total = clients?.length ?? 0;
+  let sent = 0;
+  for (const c of clients ?? []) {
+    if (await inviteClient(c as Client, abholzeiten)) {
+      sent++;
+    }
+  }
 
-  return new Response(JSON.stringify({ sent: clients?.length ?? 0 }), {
+  if (sent < total) {
+    console.error(`${total - sent} von ${total} Einladungen konnten nicht verschickt werden.`);
+  }
+
+  return new Response(JSON.stringify({ sent, failed: total - sent }), {
     headers: { 'Content-Type': 'application/json' }
   });
 });

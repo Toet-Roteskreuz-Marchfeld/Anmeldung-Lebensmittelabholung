@@ -98,22 +98,97 @@ const FROM_EMAIL = Deno.env.get('FROM_EMAIL') ?? 'onboarding@resend.dev';
 
 const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY);
 
-async function sendMail(to: string, subject: string, html: string) {
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${RESEND_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ from: FROM_EMAIL, to: [to], subject, html })
-  });
+// Kurzzeitige Fehler (z. B. "JWT issued at future" durch eine minimale
+// Zeitabweichung zwischen Supabase-Servern) würden sonst die ganze Woche
+// kosten: der zweite Cron-Lauf um 08:00 UTC verschickt nie, weil es dann in
+// Wien nicht mehr 9 Uhr ist. Bewusst eigenständig kopiert (wie die
+// Perioden-Funktionen), damit die Function ohne gemeinsame Datei im
+// Dashboard-Editor anlegbar bleibt.
+async function withRetry<T extends { error: unknown }>(
+  label: string,
+  run: () => PromiseLike<T>,
+  attempts = 3,
+  delayMs = 2000
+): Promise<T> {
+  let result = await run();
 
-  if (!response.ok) {
-    console.error(`Resend-Fehler für ${to}:`, await response.text());
-    return false;
+  for (let attempt = 2; result.error && attempt <= attempts; attempt++) {
+    console.warn(`${label}: Fehler, neuer Versuch ${attempt}/${attempts}:`, result.error);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await run();
   }
 
-  return true;
+  return result;
+}
+
+// Resend begrenzt die Anfragen pro Sekunde (je nach Tarif ca. 2-5) und lehnt
+// darüber mit 429 ab. Deshalb gehen die Mails nacheinander mit kurzer Pause
+// raus (Aufrufer warten jeweils auf sendMail), und eine abgelehnte Mail wird
+// wiederholt. Bewusst eigenständig kopiert (wie withRetry).
+const MAIL_PAUSE_MS = 600;
+const MAIL_ATTEMPTS = 4;
+let lastMailAt = 0;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendMail(to: string, subject: string, html: string): Promise<boolean> {
+  // Gleicher Schlüssel für alle Versuche dieser Mail: kam ein Versuch trotz
+  // Fehlermeldung doch an, verschickt Resend sie kein zweites Mal.
+  const idempotencyKey = crypto.randomUUID();
+
+  for (let attempt = 1; attempt <= MAIL_ATTEMPTS; attempt++) {
+    const wait = lastMailAt + MAIL_PAUSE_MS - Date.now();
+    if (wait > 0) {
+      await sleep(wait);
+    }
+    lastMailAt = Date.now();
+
+    let retryDelayMs = attempt * 1000;
+
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${RESEND_API_KEY}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey
+        },
+        body: JSON.stringify({ from: FROM_EMAIL, to: [to], subject, html })
+      });
+
+      if (response.ok) {
+        return true;
+      }
+
+      // 429 (Rate-Limit) und 5xx (Problem bei Resend) gehen beim nächsten
+      // Versuch oft durch; alles andere (ungültige Adresse, nicht
+      // verifizierte Domain, ...) ändert sich durch Wiederholen nicht.
+      const retryable = response.status === 429 || response.status >= 500;
+      console.error(
+        `Resend-Fehler für ${to} (Versuch ${attempt}/${MAIL_ATTEMPTS}, HTTP ${response.status}):`,
+        await response.text()
+      );
+
+      if (!retryable) {
+        return false;
+      }
+
+      const retryAfterSeconds = Number(response.headers.get('retry-after'));
+      if (retryAfterSeconds > 0) {
+        retryDelayMs = Math.min(retryAfterSeconds * 1000, 10000);
+      }
+    } catch (error) {
+      console.error(`Resend nicht erreichbar für ${to} (Versuch ${attempt}/${MAIL_ATTEMPTS}):`, error);
+    }
+
+    if (attempt < MAIL_ATTEMPTS) {
+      await sleep(retryDelayMs);
+    }
+  }
+
+  return false;
 }
 
 interface ClientRow {
@@ -217,7 +292,9 @@ Deno.serve(async (req) => {
 
   // Dieselbe Grenze wie current_attendance_base/print_list, statt die
   // Vienna-Wochenlogik hier ein drittes Mal nachzubauen.
-  const { data: periodStart, error: periodStartError } = await supabase.rpc('current_period_start');
+  const { data: periodStart, error: periodStartError } = await withRetry('Periode laden', () =>
+    supabase.rpc('current_period_start')
+  );
 
   if (periodStartError) {
     console.error('Fehler beim Laden der aktuellen Periode:', periodStartError);
@@ -226,8 +303,14 @@ Deno.serve(async (req) => {
 
   const [{ data: invites, error: invitesError }, { data: clients, error: clientsError }] =
     await Promise.all([
-      supabase.from('invites').select('family_number, status').gte('created_at', periodStart),
-      supabase.from('clients').select('nummer, name, ew, ki, gf, ep, musl, hund, katze, sonstiges, gruppe')
+      withRetry('Einladungen laden', () =>
+        supabase.from('invites').select('family_number, status').gte('created_at', periodStart)
+      ),
+      withRetry('Klienten laden', () =>
+        supabase
+          .from('clients')
+          .select('nummer, name, ew, ki, gf, ep, musl, hund, katze, sonstiges, gruppe')
+      )
     ]);
 
   if (invitesError || clientsError) {
@@ -278,9 +361,9 @@ Deno.serve(async (req) => {
     ${renderSection('Keine Rückmeldung', offen)}
   `;
 
-  const { data: recipients, error: recipientsError } = await supabase
-    .from('mail_recipients')
-    .select('email, kind');
+  const { data: recipients, error: recipientsError } = await withRetry('Empfänger laden', () =>
+    supabase.from('mail_recipients').select('email, kind')
+  );
 
   if (recipientsError) {
     console.error('Fehler beim Laden der Empfänger:', recipientsError);
@@ -290,43 +373,52 @@ Deno.serve(async (req) => {
   const organizers = (recipients ?? []).filter((r) => r.kind === 'organizer');
   const listViewers = (recipients ?? []).filter((r) => r.kind === 'list_viewer');
 
-  const organizerResults = await Promise.all(
-    organizers.map((r) =>
-      sendMail(r.email, `Ausgabeliste ${dateLabel}: ${kommt.length} Zusagen`, organizerHtml)
-    )
-  );
+  // Bewusst nacheinander statt parallel (siehe sendMail).
+  let organizerMailsSent = 0;
+  for (const r of organizers) {
+    const ok = await sendMail(
+      r.email,
+      `Ausgabeliste ${dateLabel}: ${kommt.length} Zusagen`,
+      organizerHtml
+    );
+    if (ok) {
+      organizerMailsSent++;
+    }
+  }
 
-  const listViewerResults = await Promise.all(
-    listViewers.map(async (r) => {
-      const { data: tokenRow, error: tokenError } = await supabase
-        .from('list_view_tokens')
-        .insert({ email: r.email })
-        .select('token')
-        .single();
+  let listViewerMailsSent = 0;
+  for (const r of listViewers) {
+    const { data: tokenRow, error: tokenError } = await withRetry(
+      `Listen-Token ${r.email}`,
+      () => supabase.from('list_view_tokens').insert({ email: r.email }).select('token').single()
+    );
 
-      if (tokenError || !tokenRow) {
-        console.error(`Konnte keinen Listen-Token für ${r.email} anlegen:`, tokenError);
-        return false;
-      }
+    if (tokenError || !tokenRow) {
+      console.error(`Konnte keinen Listen-Token für ${r.email} anlegen:`, tokenError);
+      continue;
+    }
 
-      const link = `${SITE_URL}/liste-drucken.html?token=${tokenRow.token}`;
-      const html = `
-        <p>Ausgabeliste für ${dateLabel}:</p>
-        <p><a href="${link}">${link}</a></p>
-        <p>Dieser Link ist 14 Tage gültig und zeigt immer den aktuellen Stand.</p>
-      `;
+    const link = `${SITE_URL}/liste-drucken.html?token=${tokenRow.token}`;
+    const html = `
+      <p>Ausgabeliste für ${dateLabel}:</p>
+      <p><a href="${link}">${link}</a></p>
+      <p>Dieser Link ist 14 Tage gültig und zeigt immer den aktuellen Stand.</p>
+    `;
 
-      return sendMail(r.email, `Ausgabeliste ${dateLabel}`, html);
-    })
-  );
+    if (await sendMail(r.email, `Ausgabeliste ${dateLabel}`, html)) {
+      listViewerMailsSent++;
+    }
+  }
 
   return new Response(
     JSON.stringify({
       kommt: kommt.length,
       kommtNicht: kommtNicht.length,
       offen: offen.length,
-      organizerMailsSent: organizerResults.filter(Boolean).length,
-      listViewerMailsSent: listViewerResults.filter(Boolean).length
+      organizerMailsSent,
+      organizerMailsFailed: organizers.length - organizerMailsSent,
+      listViewerMailsSent,
+      listViewerMailsFailed: listViewers.length - listViewerMailsSent
     }),
     { headers: { 'Content-Type': 'application/json' } }
   );
