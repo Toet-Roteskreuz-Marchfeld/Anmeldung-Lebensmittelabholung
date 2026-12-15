@@ -19,6 +19,12 @@ browserübergreifend.
 - Ergebnisse werden automatisch nach der aktuellen Ausgabeperiode gefiltert
 - Samstags um 9:30 Uhr (Winterzeit 8:30 Uhr) bekommt der Organisator automatisch eine
   Zusammenfassung per E-Mail (Zusagen/Absagen/offene Antworten)
+- Fällt der Samstag auf einen gesetzlichen Feiertag (z. B. 26.12.), geht statt der
+  Einladung am Montag eine Info "Ausgabe entfällt" an alle Klienten (deutsch,
+  ukrainisch, kroatisch/serbisch) und am Samstag statt der Zusammenfassung eine
+  kurze Info an Organisatoren und Listen-Betrachter
+- Jeder Versand läuft pro Woche zweimal an (eine Stunde Abstand); der zweite
+  Lauf holt nur nach, was beim ersten fehlgeschlagen ist, und verschickt nichts doppelt
 
 ## Dateien
 
@@ -28,6 +34,7 @@ browserübergreifend.
 - `liste-drucken.html` / `liste-drucken.js` – druckbare Ausgabeliste; für angemeldete Admins direkt sichtbar, sonst Ziel der personalisierten Listen-Links (Token in der URL)
 - `family-card.js` – Familienkarte (A6 auf A4, Schnittmarken, EAN-Strichcode), eingebunden in `admin-clients.html`
 - `supabase/sql/002-gruppen-perioden.sql` – Migration: Tabelle `gruppen`, Spalten `gruppe`/`k_nr`/`ean`, Periodengrenze Samstag 19 Uhr, `get_print_list()`
+- `supabase/sql/003-mail-runs.sql` – Migration: Tabelle `mail_runs` (Marker für den zweiten wöchentlichen Cron-Lauf)
 - `styles.css` – Layout und Design
 - `shared.js` – gemeinsame Logik für alle Seiten (Supabase-Client, Perioden-Berechnung, Login-Helfer)
 - `supabase-config.js` – Zugangsdaten zum eigenen Supabase-Projekt (URL + anon-Key)
@@ -373,6 +380,12 @@ browserübergreifend.
    0-3). Die Skripte oben beschreiben noch den Stand davor (Grenze 18 Uhr).
    Danach Webseite und beide Edge Functions neu hochladen.
 
+   Ebenfalls danach `supabase/sql/003-mail-runs.sql` ausführen: Es legt die
+   Tabelle `mail_runs` an, in der beide Functions vermerken, dass die
+   Zusammenfassung bzw. die Feiertags-Info einer Periode vollständig
+   verschickt wurde (Voraussetzung für den zweiten wöchentlichen Cron-Lauf,
+   siehe "Automatisierung").
+
 4. Unter **Authentication → Users** einen Admin-Account per "Add user"
    anlegen (E-Mail + Passwort). Damit meldet man sich später in
    `admin-clients.html` an. Es sind keine öffentlichen Registrierungen
@@ -479,16 +492,21 @@ werden.
    select vault.create_secret('DEIN-SERVICE-ROLE-KEY', 'service_role_key');
 
    -- pg_cron rechnet ausschließlich in UTC und kennt keine Sommer-/
-   -- Winterzeit-Umstellung. Beide Jobs laufen bewusst einmal fest um
-   -- 07:30 UTC, die Mails kommen also im Sommer um 9:30 Uhr und im Winter
-   -- um 8:30 Uhr Wiener Zeit an.
-   -- Bei bestehenden Jobs den Zeitplan stattdessen ändern, z. B.
-   -- `select cron.alter_job((select jobid from cron.job where jobname = 'send-summary'), schedule := '30 7 * * 6');`
+   -- Winterzeit-Umstellung. Beide Jobs laufen bewusst ohne Ausgleich: der
+   -- erste Aufruf um 07:30 UTC, die Mails kommen also im Sommer um 9:30 Uhr
+   -- und im Winter um 8:30 Uhr Wiener Zeit an. Der zweite Aufruf um 08:30 UTC
+   -- fängt einen ausgefallenen ersten ab (z. B. wegen einer Störung bei
+   -- Supabase) und tut sonst nichts: send-weekly-invites lädt nur Klienten
+   -- ein, die in der Periode noch keine Einladung haben, send-summary
+   -- verschickt nur, wenn die Tabelle mail_runs noch keinen Eintrag für die
+   -- Periode hat. Beim Einspielen auf eine bestehende Installation erst die
+   -- neuen Functions deployen und dann den Zeitplan umstellen, z. B. mit
+   -- `select cron.alter_job((select jobid from cron.job where jobname = 'send-summary'), schedule := '30 7,8 * * 6');`
 
-   -- Montag 07:30 UTC.
+   -- Montag 07:30 und 08:30 UTC.
    select cron.schedule(
      'send-weekly-invites',
-     '30 7 * * 1',
+     '30 7,8 * * 1',
      $$
      select net.http_post(
        url := 'https://DEIN-PROJEKT-REF.functions.supabase.co/send-weekly-invites',
@@ -504,10 +522,10 @@ werden.
      $$
    );
 
-   -- Samstag 07:30 UTC.
+   -- Samstag 07:30 und 08:30 UTC.
    select cron.schedule(
      'send-summary',
-     '30 7 * * 6',
+     '30 7,8 * * 6',
      $$
      select net.http_post(
        url := 'https://DEIN-PROJEKT-REF.functions.supabase.co/send-summary',
@@ -526,7 +544,10 @@ werden.
 5. Testen, ohne auf den Cron zu warten - die Functions verschicken bei jedem
    Aufruf sofort, verlangen dafür aber ein Token mit der Rolle `service_role`
    (mit dem öffentlichen `anon`-Key antworten sie mit `403`). Achtung: Das
-   verschickt echte Mails an alle aktiven Klienten bzw. Empfänger. Beispiel
+   verschickt echte Mails an alle aktiven Klienten bzw. Empfänger. Die Functions
+   verschicken an einem Feiertags-Samstag die Info "Ausgabe entfällt" statt der
+   normalen Mails und überspringen alles, was für die aktuelle Periode schon
+   verschickt wurde (antworten dann mit `skipped` bzw. `alreadyInvited`). Beispiel
    per curl (Key aus Settings → API, Projekt-Ref wie in Schritt 4):
 
    ```bash
@@ -616,7 +637,7 @@ kein Problem – die zeitlich neueste zählt (`current_attendance_base`/
 gelöscht, sondern bleiben unverändert in der Datenbank erhalten.
 
 Ausgelöst wird eine Periode durch die Edge Function `send-weekly-invites`
-(montags 9:30 Uhr, im Winter 8:30 Uhr, per `pg_cron`), die für jeden aktiven Klienten mit E-Mail-Adresse
+(montags 9:30 Uhr, im Winter 8:30 Uhr, per `pg_cron`; ein zweiter Aufruf eine Stunde später holt Ausgefallenes nach und lädt nur Klienten ohne Einladung dieser Periode ein), die für jeden aktiven Klienten mit E-Mail-Adresse
 eine neue `invites`-Zeile mit einem frischen Token anlegt (status `offen`)
 und einen Link mit genau diesem Token schickt. Ein Klick auf "Ja" oder
 "Nein" ruft `antwort.html` auf, das den Token gegen
@@ -634,7 +655,16 @@ als Namensliste. Zeitgleich verschickt dieselbe Function an jeden
 Listen-Betrachter (`kind = 'list_viewer'`) einen eigenen, frischen,
 14 Tage gültigen Link auf `liste-drucken.html`, der über
 `get_print_list_by_token()` immer den aktuellen Periodenstand zeigt - ganz
-ohne Login.
+ohne Login. Beide Functions prüfen, ob der Ausgabetag (der Samstag der
+Periode) ein gesetzlicher Feiertag mit festem Datum ist (1.1., 6.1., 1.5.,
+15.8., 26.10., 1.11., 8.12., 25.12., 26.12.; die beweglichen Feiertage
+fallen nie auf einen Samstag) und schicken dann statt der normalen Mails
+eine Info, dass die Ausgabe entfällt und wann die nächste ist:
+`send-weekly-invites` am Montag an alle Klienten mit E-Mail,
+`send-summary` am Samstag an Organisatoren und Listen-Betrachter (ohne
+Listen-Links). Der zweite Lauf überspringt das, sobald die Info vollständig
+verschickt ist. Sonstige Ausfalltage wie Karsamstag, Heiligabend oder
+Silvester sind nicht erfasst.
 
 ## Datenschutz
 

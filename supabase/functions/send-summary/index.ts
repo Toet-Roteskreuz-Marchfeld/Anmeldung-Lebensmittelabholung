@@ -1,7 +1,10 @@
 // Wird samstags per pg_cron aufgerufen (siehe README, Abschnitt
-// "Automatisierung"). pg_cron läuft in UTC; der Aufruf um 07:30 UTC kommt
-// bewusst ohne Sommer-/Winterzeit-Ausgleich an: um 9:30 Uhr im Sommer und
-// um 8:30 Uhr im Winter. Fasst die Einladungen der aktuellen Ausgabeperiode
+// "Automatisierung"). pg_cron läuft in UTC; der erste Aufruf um 07:30 UTC
+// kommt bewusst ohne Sommer-/Winterzeit-Ausgleich an: um 9:30 Uhr im Sommer
+// und um 8:30 Uhr im Winter. Ein zweiter Aufruf um 08:30 UTC fängt einen
+// ausgefallenen oder unvollständigen ersten ab (Marker in "mail_runs"). Ist
+// der Samstag ein Feiertag, geht statt der Zusammenfassung eine kurze Info
+// "Ausgabe entfällt" an alle Empfänger. Fasst die Einladungen der aktuellen Ausgabeperiode
 // zusammen - wer zugesagt, abgesagt oder noch nicht geantwortet hat - und
 // schickt das Ergebnis an alle Organisatoren. Liest direkt aus "invites"
 // (dort steht der Status ohnehin schon aktuell, angelegt von
@@ -79,15 +82,18 @@ function getPeriodSaturday(date: Date = new Date()) {
   return saturday;
 }
 
-function formatPeriodLabel(date: Date = new Date()) {
-  const s = getPeriodSaturday(date);
+function formatSaturday(saturday: Date) {
   return new Intl.DateTimeFormat('de-DE', {
     weekday: 'long',
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
     timeZone: 'UTC'
-  }).format(s);
+  }).format(saturday);
+}
+
+function formatPeriodLabel(date: Date = new Date()) {
+  return formatSaturday(getPeriodSaturday(date));
 }
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
@@ -275,6 +281,40 @@ function renderKommtTable(rows: ClientRow[]) {
   `;
 }
 
+// Gesetzliche Feiertage in Österreich mit festem Datum (Tag.Monat). Die
+// beweglichen (Ostermontag, Christi Himmelfahrt, Pfingstmontag, Fronleichnam)
+// fallen nie auf einen Samstag und müssen hier daher nicht berechnet werden.
+// Karsamstag, Heiligabend und Silvester sind keine gesetzlichen Feiertage und
+// deshalb nicht enthalten. Bewusst eigenständig kopiert (wie withRetry).
+const FIXED_HOLIDAYS = new Set(['1.1', '6.1', '1.5', '15.8', '26.10', '1.11', '8.12', '25.12', '26.12']);
+
+function isHoliday(date: Date): boolean {
+  return FIXED_HOLIDAYS.has(`${date.getUTCDate()}.${date.getUTCMonth() + 1}`);
+}
+
+// Nächster Samstag nach dem Feiertag, an dem wieder ausgegeben wird.
+function nextOutputSaturday(saturday: Date): Date {
+  const next = new Date(saturday);
+  do {
+    next.setUTCDate(next.getUTCDate() + 7);
+  } while (isHoliday(next));
+  return next;
+}
+
+// Name dieses Laufs in der Tabelle "mail_runs".
+const JOB_NAME = 'send-summary';
+
+// Vermerkt, dass für die Periode alles verschickt ist (der zweite Lauf der
+// Woche überspringt dann).
+async function markRunDone(periodStart: string) {
+  const { error } = await withRetry('Versandstatus speichern', () =>
+    supabase.from('mail_runs').insert({ job: JOB_NAME, period_start: periodStart })
+  );
+  if (error) {
+    console.error('Konnte den Versandstatus nicht speichern:', error);
+  }
+}
+
 // Das Gateway hat die Signatur des Bearer-Tokens bereits geprüft (verify_jwt
 // ist aktiv), hier genügt daher die Rolle im Token. Ein Vergleich mit
 // SUPABASE_SERVICE_ROLE_KEY würde nie passen: das ist inzwischen ein neuer
@@ -307,6 +347,8 @@ Deno.serve(async (req) => {
     });
   }
 
+  const saturday = getPeriodSaturday();
+
   // Dieselbe Grenze wie current_attendance_base/print_list, statt die
   // Vienna-Wochenlogik hier ein drittes Mal nachzubauen.
   const { data: periodStart, error: periodStartError } = await withRetry('Periode laden', () =>
@@ -316,6 +358,76 @@ Deno.serve(async (req) => {
   if (periodStartError) {
     console.error('Fehler beim Laden der aktuellen Periode:', periodStartError);
     return new Response(JSON.stringify({ error: periodStartError.message }), { status: 500 });
+  }
+
+  // Der Cron startet die Function pro Woche zweimal (siehe README). Ist für
+  // diese Periode schon alles verschickt, tut der zweite Lauf nichts.
+  const { data: schonVersendet, error: runError } = await withRetry('Versandstatus laden', () =>
+    supabase
+      .from('mail_runs')
+      .select('job')
+      .eq('job', JOB_NAME)
+      .eq('period_start', periodStart)
+      .maybeSingle()
+  );
+
+  if (runError) {
+    console.error('Fehler beim Laden des Versandstatus:', runError);
+    return new Response(JSON.stringify({ error: runError.message }), { status: 500 });
+  }
+
+  if (schonVersendet) {
+    return new Response(JSON.stringify({ skipped: 'already sent' }), {
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  const { data: recipients, error: recipientsError } = await withRetry('Empfänger laden', () =>
+    supabase.from('mail_recipients').select('email, kind')
+  );
+
+  if (recipientsError) {
+    console.error('Fehler beim Laden der Empfänger:', recipientsError);
+    return new Response(JSON.stringify({ error: recipientsError.message }), { status: 500 });
+  }
+
+  const organizers = (recipients ?? []).filter((r) => r.kind === 'organizer');
+  const listViewers = (recipients ?? []).filter((r) => r.kind === 'list_viewer');
+
+  // Fällt der Ausgabetag (heute, Samstag) auf einen Feiertag, gibt es keine
+  // Ausgabe und keine Ausgabeliste: statt der Zusammenfassung und der Links
+  // geht eine kurze Info an alle Empfänger. Bei einem Teilfehler gibt es
+  // keinen Marker, der zweite Lauf wiederholt dann den ganzen Versand.
+  if (isHoliday(saturday)) {
+    const de = formatSaturday(saturday);
+    const html = `
+      <p>Am <strong>${de}</strong> ist Feiertag. Die Tafel-Ausgabe fällt daher <strong>aus</strong>,
+      es gibt keine Ausgabeliste.</p>
+      <p>Die nächste Ausgabe ist am <strong>${formatSaturday(nextOutputSaturday(saturday))}</strong>.</p>
+    `;
+
+    const everyone = [...organizers, ...listViewers];
+    let noticesSent = 0;
+    for (const r of everyone) {
+      if (await sendMail(r.email, `Tafel-Ausgabe am ${de} entfällt (Feiertag)`, html)) {
+        noticesSent++;
+      }
+    }
+
+    const noticesFailed = everyone.length - noticesSent;
+    if (noticesFailed === 0) {
+      await markRunDone(periodStart);
+    }
+
+    return new Response(
+      JSON.stringify({
+        holiday: saturday.toISOString().slice(0, 10),
+        noticesSent,
+        noticesFailed,
+        completed: noticesFailed === 0
+      }),
+      { headers: { 'Content-Type': 'application/json' } }
+    );
   }
 
   const [{ data: invites, error: invitesError }, { data: clients, error: clientsError }] =
@@ -378,18 +490,6 @@ Deno.serve(async (req) => {
     ${renderSection('Keine Rückmeldung', offen)}
   `;
 
-  const { data: recipients, error: recipientsError } = await withRetry('Empfänger laden', () =>
-    supabase.from('mail_recipients').select('email, kind')
-  );
-
-  if (recipientsError) {
-    console.error('Fehler beim Laden der Empfänger:', recipientsError);
-    return new Response(JSON.stringify({ error: recipientsError.message }), { status: 500 });
-  }
-
-  const organizers = (recipients ?? []).filter((r) => r.kind === 'organizer');
-  const listViewers = (recipients ?? []).filter((r) => r.kind === 'list_viewer');
-
   // Bewusst nacheinander statt parallel (siehe sendMail).
   let organizerMailsSent = 0;
   for (const r of organizers) {
@@ -427,6 +527,16 @@ Deno.serve(async (req) => {
     }
   }
 
+  // Nur bei vollständigem Erfolg als erledigt markieren. Ist etwas
+  // fehlgeschlagen, wiederholt der zweite Lauf den ganzen Versand; Empfänger,
+  // die schon etwas bekommen haben, erhalten dann die Mail ein zweites Mal.
+  const completed =
+    organizerMailsSent === organizers.length && listViewerMailsSent === listViewers.length;
+
+  if (completed) {
+    await markRunDone(periodStart);
+  }
+
   return new Response(
     JSON.stringify({
       kommt: kommt.length,
@@ -435,7 +545,8 @@ Deno.serve(async (req) => {
       organizerMailsSent,
       organizerMailsFailed: organizers.length - organizerMailsSent,
       listViewerMailsSent,
-      listViewerMailsFailed: listViewers.length - listViewerMailsSent
+      listViewerMailsFailed: listViewers.length - listViewerMailsSent,
+      completed
     }),
     { headers: { 'Content-Type': 'application/json' } }
   );

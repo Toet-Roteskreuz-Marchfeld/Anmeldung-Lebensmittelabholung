@@ -1,7 +1,10 @@
 // Wird montags per pg_cron aufgerufen (siehe README, Abschnitt
-// "Automatisierung"). pg_cron läuft in UTC; der Aufruf um 07:30 UTC kommt
-// bewusst ohne Sommer-/Winterzeit-Ausgleich an: um 9:30 Uhr im Sommer und
-// um 8:30 Uhr im Winter. Legt für jeden aktiven Klienten mit E-Mail-Adresse
+// "Automatisierung"). pg_cron läuft in UTC; der erste Aufruf um 07:30 UTC
+// kommt bewusst ohne Sommer-/Winterzeit-Ausgleich an: um 9:30 Uhr im Sommer
+// und um 8:30 Uhr im Winter. Ein zweiter Aufruf um 08:30 UTC fängt einen
+// ausgefallenen ersten ab: er lädt nur Klienten ein, die in der aktuellen
+// Periode noch keine Einladung haben. Fällt der kommende Samstag auf einen
+// Feiertag, geht stattdessen eine Info "Ausgabe entfällt" an alle. Legt für jeden aktiven Klienten mit E-Mail-Adresse
 // eine neue "invites"-Zeile mit einem frischen Token an (status 'offen')
 // und schickt einen personalisierten Link mit genau diesem Token - je
 // einen zum direkten Zusagen und einen zum direkten Absagen. Ein älterer
@@ -76,15 +79,18 @@ function getPeriodSaturday(date: Date = new Date()) {
   return saturday;
 }
 
-function formatPeriodLabel(date: Date = new Date(), locale = 'de-DE') {
-  const s = getPeriodSaturday(date);
+function formatSaturday(saturday: Date, locale = 'de-DE') {
   return new Intl.DateTimeFormat(locale, {
     weekday: 'long',
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
     timeZone: 'UTC'
-  }).format(s);
+  }).format(saturday);
+}
+
+function formatPeriodLabel(date: Date = new Date(), locale = 'de-DE') {
+  return formatSaturday(getPeriodSaturday(date), locale);
 }
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
@@ -248,7 +254,83 @@ async function inviteClient(client: Client, abholzeiten: Map<number, string>): P
     return false;
   }
 
-  return sendInvite(client, invite.token, client.gruppe ? (abholzeiten.get(client.gruppe) ?? null) : null);
+  const sent = await sendInvite(
+    client,
+    invite.token,
+    client.gruppe ? (abholzeiten.get(client.gruppe) ?? null) : null
+  );
+
+  if (!sent) {
+    // Einladung wieder entfernen, damit der zweite Cron-Lauf der Woche diese
+    // Familie nachholt (er überspringt alle, die schon eine Einladung haben).
+    // Kam die Mail doch an, bekommt die Familie dann eine zweite; nur deren
+    // Link gilt (der jeweils neueste Token), der erste wird ungültig.
+    const { error: deleteError } = await supabase.from('invites').delete().eq('token', invite.token);
+    if (deleteError) {
+      console.error(`Konnte fehlgeschlagene Einladung für Familie ${client.nummer} nicht entfernen:`, deleteError);
+    }
+  }
+
+  return sent;
+}
+
+// Gesetzliche Feiertage in Österreich mit festem Datum (Tag.Monat). Die
+// beweglichen (Ostermontag, Christi Himmelfahrt, Pfingstmontag, Fronleichnam)
+// fallen nie auf einen Samstag und müssen hier daher nicht berechnet werden.
+// Karsamstag, Heiligabend und Silvester sind keine gesetzlichen Feiertage und
+// deshalb nicht enthalten. Bewusst eigenständig kopiert (wie withRetry).
+const FIXED_HOLIDAYS = new Set(['1.1', '6.1', '1.5', '15.8', '26.10', '1.11', '8.12', '25.12', '26.12']);
+
+function isHoliday(date: Date): boolean {
+  return FIXED_HOLIDAYS.has(`${date.getUTCDate()}.${date.getUTCMonth() + 1}`);
+}
+
+// Nächster Samstag nach dem Feiertag, an dem wieder ausgegeben wird.
+function nextOutputSaturday(saturday: Date): Date {
+  const next = new Date(saturday);
+  do {
+    next.setUTCDate(next.getUTCDate() + 7);
+  } while (isHoliday(next));
+  return next;
+}
+
+// Name dieses Laufs in der Tabelle "mail_runs" (hier nur für die
+// Feiertags-Info; die normalen Einladungen erkennt der zweite Lauf an der
+// Tabelle "invites").
+const JOB_NAME = 'send-weekly-invites';
+
+// Statt der Einladung: Info, dass der Samstag ein Feiertag ist und die
+// Ausgabe ausfällt (deutsch, ukrainisch, kroatisch/serbisch wie die Einladung).
+async function sendHolidayNotice(client: Client, saturday: Date): Promise<boolean> {
+  const next = nextOutputSaturday(saturday);
+  const de = formatSaturday(saturday, 'de-DE');
+  const uk = formatSaturday(saturday, 'uk-UA');
+  const hr = formatSaturday(saturday, 'hr-HR');
+
+  const html = `
+    <div style="max-width:560px;font-family:Arial,Helvetica,sans-serif;line-height:1.5">
+      <h3 style="margin-bottom:4px">Deutsch</h3>
+      <p>Hallo ${client.name},</p>
+      <p>am <strong>${de}</strong> ist Feiertag. Die Tafel-Ausgabe fällt daher <strong>aus</strong>.</p>
+      <p>Die nächste Ausgabe ist am <strong>${formatSaturday(next, 'de-DE')}</strong>.</p>
+      <hr />
+      <h3 style="margin-bottom:4px">Українська</h3>
+      <p>Доброго дня, ${client.name}!</p>
+      <p>У <strong>${uk}</strong> — державне свято. Тому видача продуктів Tafel <strong>не відбудеться</strong>.</p>
+      <p>Наступна видача: <strong>${formatSaturday(next, 'uk-UA')}</strong>.</p>
+      <hr />
+      <h3 style="margin-bottom:4px">Hrvatski / Srpski</h3>
+      <p>Dobar dan, ${client.name}!</p>
+      <p><strong>${hr}</strong> je državni praznik. Zato se podjela namirnica (Tafel) <strong>ne održava</strong>.</p>
+      <p>Sljedeća podjela: <strong>${formatSaturday(next, 'hr-HR')}</strong>.</p>
+    </div>
+  `;
+
+  return sendMail(
+    client.email,
+    `Tafel Marchfeld: Ausgabe entfällt (Feiertag) · Видачі не буде · Nema podjele`,
+    html
+  );
 }
 
 // Das Gateway hat die Signatur des Bearer-Tokens bereits geprüft (verify_jwt
@@ -283,7 +365,13 @@ Deno.serve(async (req) => {
     });
   }
 
-  const [{ data: clients, error }, { data: gruppen, error: gruppenError }] = await Promise.all([
+  const saturday = getPeriodSaturday();
+
+  const [
+    { data: clients, error },
+    { data: gruppen, error: gruppenError },
+    { data: periodStart, error: periodStartError }
+  ] = await Promise.all([
     withRetry('Klienten laden', () =>
       supabase
         .from('clients')
@@ -291,15 +379,87 @@ Deno.serve(async (req) => {
         .eq('aktiv', true)
         .not('email', 'is', null)
     ),
-    withRetry('Gruppen laden', () => supabase.from('gruppen').select('nummer, abholzeit'))
+    withRetry('Gruppen laden', () => supabase.from('gruppen').select('nummer, abholzeit')),
+    withRetry('Periode laden', () => supabase.rpc('current_period_start'))
   ]);
 
-  if (error || gruppenError) {
-    console.error('Fehler beim Laden der Daten:', error ?? gruppenError);
-    return new Response(JSON.stringify({ error: (error ?? gruppenError)?.message }), {
-      status: 500
-    });
+  if (error || gruppenError || periodStartError) {
+    const loadError = error ?? gruppenError ?? periodStartError;
+    console.error('Fehler beim Laden der Daten:', loadError);
+    return new Response(JSON.stringify({ error: loadError?.message }), { status: 500 });
   }
+
+  // Fällt der Ausgabetag auf einen Feiertag, gibt es keine Ausgabe: statt der
+  // Einladung geht eine Info an alle. Der zweite Lauf der Woche überspringt
+  // das, sobald die Info vollständig verschickt ist (Marker in "mail_runs").
+  // Bei einem Teilfehler wiederholt er den ganzen Versand.
+  if (isHoliday(saturday)) {
+    const { data: schonInformiert, error: runError } = await withRetry('Versandstatus laden', () =>
+      supabase
+        .from('mail_runs')
+        .select('job')
+        .eq('job', JOB_NAME)
+        .eq('period_start', periodStart)
+        .maybeSingle()
+    );
+
+    if (runError) {
+      console.error('Fehler beim Laden des Versandstatus:', runError);
+      return new Response(JSON.stringify({ error: runError.message }), { status: 500 });
+    }
+
+    const date = saturday.toISOString().slice(0, 10);
+
+    if (schonInformiert) {
+      return new Response(JSON.stringify({ skipped: 'holiday notice already sent', date }), {
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+
+    let noticesSent = 0;
+    for (const c of clients ?? []) {
+      if (await sendHolidayNotice(c as Client, saturday)) {
+        noticesSent++;
+      }
+    }
+
+    const noticesFailed = (clients?.length ?? 0) - noticesSent;
+
+    if (noticesFailed === 0) {
+      const { error: markError } = await withRetry('Versandstatus speichern', () =>
+        supabase.from('mail_runs').insert({ job: JOB_NAME, period_start: periodStart })
+      );
+      if (markError) {
+        console.error('Konnte den Versandstatus nicht speichern:', markError);
+      }
+    }
+
+    return new Response(
+      JSON.stringify({
+        holiday: date,
+        noticesSent,
+        noticesFailed,
+        completed: noticesFailed === 0
+      }),
+      { headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+
+  // Der Cron startet die Function pro Woche zweimal (siehe README). Wer in
+  // dieser Periode schon eine Einladung hat, wird übersprungen: der zweite
+  // Lauf holt so nur nach, was beim ersten fehlgeschlagen ist, und
+  // verschickt nichts doppelt.
+  const { data: eingeladene, error: eingeladeneError } = await withRetry('Einladungen laden', () =>
+    supabase.from('invites').select('family_number').gte('created_at', periodStart)
+  );
+
+  if (eingeladeneError) {
+    console.error('Fehler beim Laden der Einladungen:', eingeladeneError);
+    return new Response(JSON.stringify({ error: eingeladeneError.message }), { status: 500 });
+  }
+
+  const bereitsEingeladen = new Set((eingeladene ?? []).map((i) => i.family_number));
+  const offen = (clients ?? []).filter((c) => !bereitsEingeladen.has(c.nummer));
 
   // "18:30:00" -> "18:30"
   const abholzeiten = new Map<number, string>(
@@ -307,19 +467,23 @@ Deno.serve(async (req) => {
   );
 
   // Bewusst nacheinander statt parallel (siehe sendMail).
-  const total = clients?.length ?? 0;
   let sent = 0;
-  for (const c of clients ?? []) {
+  for (const c of offen) {
     if (await inviteClient(c as Client, abholzeiten)) {
       sent++;
     }
   }
 
-  if (sent < total) {
-    console.error(`${total - sent} von ${total} Einladungen konnten nicht verschickt werden.`);
+  if (sent < offen.length) {
+    console.error(`${offen.length - sent} von ${offen.length} Einladungen konnten nicht verschickt werden.`);
   }
 
-  return new Response(JSON.stringify({ sent, failed: total - sent }), {
-    headers: { 'Content-Type': 'application/json' }
-  });
+  return new Response(
+    JSON.stringify({
+      sent,
+      failed: offen.length - sent,
+      alreadyInvited: (clients?.length ?? 0) - offen.length
+    }),
+    { headers: { 'Content-Type': 'application/json' } }
+  );
 });
