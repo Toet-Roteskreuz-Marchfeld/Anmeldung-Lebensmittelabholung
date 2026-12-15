@@ -145,19 +145,33 @@ function cropMarksSvg() {
          xmlns="http://www.w3.org/2000/svg" stroke="#000" stroke-width="0.25">${lines}</svg>`;
 }
 
+// Größte Schriftgröße (in mm), bei der der Text noch in die Kartenbreite
+// passt. Arial/Helvetica: Ziffern sind 0,556 em breit, der Schrägstrich
+// 0,278 em. So bleiben kurze Nummern riesig, und auch lange passen noch.
+const CARD_VALUE_MAX_WIDTH_MM = 89;
+const CARD_VALUE_MAX_SIZE_MM = 56;
+
+function cardValueFontSizeMm(text) {
+  const em = [...String(text)].reduce((sum, ch) => sum + (ch === '/' ? 0.278 : 0.556), 0);
+  return Math.min(CARD_VALUE_MAX_SIZE_MM, CARD_VALUE_MAX_WIDTH_MM / em);
+}
+
 function buildFamilyCardHtml(client) {
   const nummer = escapeHtml(client.nummer);
+  const personen = `${escapeHtml(client.ew)}/${escapeHtml(client.ki)}`;
   const kNr = client.k_nr != null ? escapeHtml(client.k_nr) : '&ndash;';
 
   return `
     <section class="card-sheet">
       ${cropMarksSvg()}
       <div class="card-face card-front">
-        <div class="card-label">Familiennummer</div>
-        <div class="card-number">${nummer}</div>
-        <div class="card-counts">
-          <div><strong>${escapeHtml(client.ew)}</strong> Erwachsene</div>
-          <div><strong>${escapeHtml(client.ki)}</strong> Kinder</div>
+        <div class="card-block">
+          <div class="card-label">Nummer</div>
+          <div class="card-value" style="font-size: ${cardValueFontSizeMm(client.nummer).toFixed(1)}mm">${nummer}</div>
+        </div>
+        <div class="card-block">
+          <div class="card-label">Erwachsene | Kinder</div>
+          <div class="card-value" style="font-size: ${cardValueFontSizeMm(`${client.ew}/${client.ki}`).toFixed(1)}mm">${personen}</div>
         </div>
       </div>
     </section>

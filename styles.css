@@ -554,26 +554,27 @@ td.row-actions button + button {
     text-align: center;
   }
 
+  .card-front {
+    justify-content: space-around;
+  }
+
+  .card-block {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
   .card-label {
-    font-size: 16pt;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+    font-size: 18pt;
   }
 
-  .card-number {
-    font-size: 110pt;
+  /* Die Schriftgröße setzt family-card.js pro Karte, passend zur
+     Stellenzahl (Nummer bzw. Erwachsene/Kinder). */
+  .card-value {
     font-weight: 700;
-    line-height: 1.1;
-    margin: 6mm 0 10mm;
-  }
-
-  .card-counts {
-    font-size: 24pt;
-    line-height: 1.5;
-  }
-
-  .card-counts strong {
-    font-size: 34pt;
+    line-height: 0.9;
+    white-space: nowrap;
   }
 
   .card-name {
