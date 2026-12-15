@@ -16,7 +16,13 @@ function initClients() {
 
   let clients = [];
   let gruppen = [];
+  // Nummer -> 'ja' | 'nein': die zuletzt gespeicherte Antwort der aktuellen Periode.
+  let attendanceByFamily = new Map();
   const gruppeSelect = document.getElementById('client-gruppe');
+  const attendanceMessage = document.getElementById('attendance-message');
+
+  document.getElementById('attendance-period').textContent =
+    'Antworten für die Ausgabe am ' + formatPeriodLabel() + '.';
 
   function showClients() {
     loginSection.classList.add('hidden');
@@ -117,7 +123,7 @@ function initClients() {
 
     if (error) {
       console.error('Supabase clients save error:', error);
-      setStatus(formMessage, 'Fehler beim Speichern. Sind Nummer, K-Nr., EAN oder E-Mail bereits vergeben?', 'error');
+      setStatus(formMessage, 'Fehler beim Speichern. Sind Nummer, K-Nr. oder EAN bereits vergeben?', 'error');
       return;
     }
 
@@ -129,6 +135,15 @@ function initClients() {
     const editId = event.target.dataset.editId;
     const deleteId = event.target.dataset.deleteId;
     const cardId = event.target.dataset.cardId;
+    const attendId = event.target.dataset.attendId;
+
+    if (attendId) {
+      const client = clients.find((c) => String(c.id) === attendId);
+      if (client) {
+        await setAttendance(client, event.target.dataset.attendValue);
+      }
+      return;
+    }
 
     if (cardId) {
       const client = clients.find((c) => String(c.id) === cardId);
@@ -183,9 +198,52 @@ function initClients() {
     );
   }
 
+  const ATTENDANCE_LABELS = { ja: 'Kommt', nein: 'Kommt nicht' };
+
+  // Zusage/Absage für die aktuelle Periode händisch eintragen, z. B. wenn die
+  // Mail einen Klienten nicht erreicht. Wirkt wie der Klick auf den Mail-Link
+  // (siehe supabase/sql/005-admin-zusage.sql).
+  async function setAttendance(client, value) {
+    const label = value === 'ja' ? 'Zusage' : 'Absage';
+    const confirmed = window.confirm(
+      `${label} für Nr. ${client.nummer} ${client.name} für die Ausgabe am ${formatPeriodLabel()} eintragen?`
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
+    const { error } = await supabaseClient.rpc('admin_set_attendance', {
+      p_family_number: client.nummer,
+      p_attendance: value
+    });
+
+    if (error) {
+      console.error('Supabase admin_set_attendance error:', error);
+      setStatus(attendanceMessage, `${label} für Nr. ${client.nummer} konnte nicht gespeichert werden.`, 'error');
+      return;
+    }
+
+    setStatus(attendanceMessage, `${label} für Nr. ${client.nummer} ${client.name} eingetragen.`, 'success');
+    await loadAttendance();
+    renderClients(filterClients(searchInput.value));
+  }
+
+  async function loadAttendance() {
+    const { data, error } = await supabaseClient.rpc('admin_attendance_status');
+
+    if (error) {
+      console.error('Supabase admin_attendance_status error:', error);
+      attendanceByFamily = new Map();
+      return;
+    }
+
+    attendanceByFamily = new Map((data || []).map((r) => [r.family_number, r.attendance]));
+  }
+
   function renderClients(list) {
     if (list.length === 0) {
-      clientsBody.innerHTML = '<tr><td colspan="17">Keine Klienten gefunden.</td></tr>';
+      clientsBody.innerHTML = '<tr><td colspan="18">Keine Klienten gefunden.</td></tr>';
       return;
     }
 
@@ -209,7 +267,10 @@ function initClients() {
           <td>${c.hund}</td>
           <td>${c.katze}</td>
           <td>${c.sonstiges ?? ''}</td>
+          <td>${ATTENDANCE_LABELS[attendanceByFamily.get(c.nummer)] ?? ''}</td>
           <td class="row-actions">
+            <button type="button" class="secondary small" data-attend-id="${c.id}" data-attend-value="ja">Zusage</button>
+            <button type="button" class="secondary small" data-attend-id="${c.id}" data-attend-value="nein">Absage</button>
             <button type="button" class="secondary small" data-card-id="${c.id}">Karte</button>
             <button type="button" class="secondary small" data-edit-id="${c.id}">Bearbeiten</button>
             <button type="button" class="secondary small" data-delete-id="${c.id}">Löschen</button>
@@ -246,11 +307,12 @@ function initClients() {
 
     if (error) {
       console.error('Supabase clients load error:', error);
-      clientsBody.innerHTML = '<tr><td colspan="17">Fehler beim Laden der Klienten.</td></tr>';
+      clientsBody.innerHTML = '<tr><td colspan="18">Fehler beim Laden der Klienten.</td></tr>';
       return;
     }
 
     clients = data || [];
+    await loadAttendance();
     renderClients(filterClients(searchInput.value));
   }
 }

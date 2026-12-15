@@ -36,6 +36,7 @@ browserübergreifend.
 - `supabase/sql/002-gruppen-perioden.sql` – Migration: Tabelle `gruppen`, Spalten `gruppe`/`k_nr`/`ean`, Periodengrenze Samstag 19 Uhr, `get_print_list()`
 - `supabase/sql/003-mail-runs.sql` – Migration: Tabelle `mail_runs` (Marker für den zweiten wöchentlichen Cron-Lauf)
 - `supabase/sql/004-klienten-email-mehrfach.sql` – Migration: entfernt den Eindeutigkeits-Index auf `clients.email` (mehrere Klienten dürfen dieselbe Adresse haben)
+- `supabase/sql/005-admin-zusage.sql` – Migration: `admin_set_attendance()` und `admin_attendance_status()` für die händische Zusage/Absage in der Klientenverwaltung
 - `styles.css` – Layout und Design
 - `shared.js` – gemeinsame Logik für alle Seiten (Supabase-Client, Perioden-Berechnung, Login-Helfer)
 - `supabase-config.js` – Zugangsdaten zum eigenen Supabase-Projekt (URL + anon-Key)
@@ -388,9 +389,12 @@ browserübergreifend.
    Listen-Link bzw. Feiertags-Info). Voraussetzung für den zweiten
    wöchentlichen Cron-Lauf, siehe "Automatisierung".
 
-   Außerdem `supabase/sql/004-klienten-email-mehrfach.sql` ausführen: dieselbe
-   E-Mail-Adresse darf dann bei mehreren Klienten stehen, z. B. bei Partnern
-   mit einem gemeinsamen Postfach.
+   Außerdem `supabase/sql/004-klienten-email-mehrfach.sql` (dieselbe
+   E-Mail-Adresse darf bei mehreren Klienten stehen, z. B. bei Partnern mit
+   einem gemeinsamen Postfach) und `supabase/sql/005-admin-zusage.sql`
+   ausführen. Letzteres legt die Funktionen für die händische Zusage/Absage
+   in der Klientenverwaltung an, siehe "Wochenlogik". Zuerst das SQL
+   ausführen, dann die Webseite veröffentlichen.
 
 4. Unter **Authentication → Users** einen Admin-Account per "Add user"
    anlegen (E-Mail + Passwort). Damit meldet man sich später in
@@ -673,6 +677,19 @@ Listen-Links). Auch hier hat jeder Empfänger einen eigenen Marker in
 haben. Eine falsch eingetragene Adresse betrifft so nur sich selbst, alle
 anderen bekommen nichts doppelt. Sonstige Ausfalltage wie Karsamstag, Heiligabend oder
 Silvester sind nicht erfasst.
+
+**Händische Zusage/Absage:** Erreicht die Mail einen Klienten nicht (oder hat
+er keine Adresse), trägt ein angemeldeter Admin die Antwort in der
+Klientenverwaltung selbst ein: in der Zeile des Klienten auf "Zusage" bzw.
+"Absage" klicken und bestätigen. Die Spalte "Antwort" zeigt die zuletzt
+gespeicherte Antwort der aktuellen Periode. Dahinter stehen die Funktionen
+`admin_set_attendance()` und `admin_attendance_status()`
+(`supabase/sql/005-admin-zusage.sql`, nur für angemeldete Admins). Der Eintrag
+wirkt wie ein Klick auf den Mail-Link: die Familie steht auf der Ausgabeliste
+der Tagesleiter und in der Zusammenfassung für die Organisatoren. Gibt es in
+der Periode noch keine Einladung, wird eine angelegt (ohne Mail); der zweite
+Cron-Lauf von `send-weekly-invites` überspringt diese Familie dann.
+Mehrfaches Eintragen ist unkritisch, die zeitlich neueste Antwort zählt.
 
 ## Datenschutz
 
