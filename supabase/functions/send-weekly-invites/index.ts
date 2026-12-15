@@ -332,7 +332,7 @@ async function sendHolidayNotice(client: Client, saturday: Date): Promise<boolea
       <h3 style="margin-bottom:4px">Hrvatski / Srpski</h3>
       <p>Dobar dan, ${client.name}!</p>
       <p><strong>${hr}</strong> je državni praznik. Zato se podjela namirnica (Tafel) <strong>ne održava</strong>.</p>
-      <p>Sljedeća podjela: <strong>${formatSaturday(next, 'hr-HR')}</strong>.</p>
+      <p>Sljedeća podjela: <strong>${formatSaturday(next, 'hr-HR')}</strong></p>
     </div>
   `;
 
