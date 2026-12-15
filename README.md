@@ -35,6 +35,7 @@ browserübergreifend.
 - `family-card.js` – Familienkarte (A6 auf A4, Schnittmarken, EAN-Strichcode), eingebunden in `admin-clients.html`
 - `supabase/sql/002-gruppen-perioden.sql` – Migration: Tabelle `gruppen`, Spalten `gruppe`/`k_nr`/`ean`, Periodengrenze Samstag 19 Uhr, `get_print_list()`
 - `supabase/sql/003-mail-runs.sql` – Migration: Tabelle `mail_runs` (Marker für den zweiten wöchentlichen Cron-Lauf)
+- `supabase/sql/004-klienten-email-mehrfach.sql` – Migration: entfernt den Eindeutigkeits-Index auf `clients.email` (mehrere Klienten dürfen dieselbe Adresse haben)
 - `styles.css` – Layout und Design
 - `shared.js` – gemeinsame Logik für alle Seiten (Supabase-Client, Perioden-Berechnung, Login-Helfer)
 - `supabase-config.js` – Zugangsdaten zum eigenen Supabase-Projekt (URL + anon-Key)
@@ -115,6 +116,7 @@ browserübergreifend.
 
    -- Nur für gesetzte Adressen eindeutig - mehrere Klienten ohne E-Mail
    -- verletzen den Index nicht, weil mehrere NULLs erlaubt sind.
+   -- (Später wieder entfernt: siehe supabase/sql/004-klienten-email-mehrfach.sql.)
    create unique index clients_email_key on clients (email) where email is not null;
 
    alter table clients enable row level security;
@@ -385,6 +387,10 @@ browserübergreifend.
    vermerken, dass eine Mail erfolgreich verschickt wurde (Zusammenfassung,
    Listen-Link bzw. Feiertags-Info). Voraussetzung für den zweiten
    wöchentlichen Cron-Lauf, siehe "Automatisierung".
+
+   Außerdem `supabase/sql/004-klienten-email-mehrfach.sql` ausführen: dieselbe
+   E-Mail-Adresse darf dann bei mehreren Klienten stehen, z. B. bei Partnern
+   mit einem gemeinsamen Postfach.
 
 4. Unter **Authentication → Users** einen Admin-Account per "Add user"
    anlegen (E-Mail + Passwort). Damit meldet man sich später in
