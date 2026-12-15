@@ -136,7 +136,10 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function sendMail(to: string, subject: string, html: string): Promise<boolean> {
+async function sendMail(rawTo: string, subject: string, html: string): Promise<boolean> {
+  // Ein Leerzeichen am Ende der gespeicherten Adresse würde Resend ablehnen.
+  const to = rawTo.trim();
+
   // Gleicher Schlüssel für alle Versuche dieser Mail: kam ein Versuch trotz
   // Fehlermeldung doch an, verschickt Resend sie kein zweites Mal.
   const idempotencyKey = crypto.randomUUID();
@@ -294,10 +297,17 @@ function nextOutputSaturday(saturday: Date): Date {
   return next;
 }
 
-// Name dieses Laufs in der Tabelle "mail_runs" (hier nur für die
-// Feiertags-Info; die normalen Einladungen erkennt der zweite Lauf an der
-// Tabelle "invites").
-const JOB_NAME = 'send-weekly-invites';
+// Für die Feiertags-Info trägt die Function pro Klient und Periode nach dem
+// erfolgreichen Versand einen Marker in "mail_runs" ein (job =
+// "send-weekly-invites:holiday:<nummer>"). Der zweite Lauf der Woche schickt
+// nur an Klienten ohne Marker, niemand bekommt etwas doppelt, und eine
+// fehlerhafte Adresse betrifft keinen anderen. Die normalen Einladungen
+// erkennt der zweite Lauf an der Tabelle "invites".
+const JOB_PREFIX = 'send-weekly-invites';
+
+function holidayMarkerJob(nummer: number) {
+  return `${JOB_PREFIX}:holiday:${nummer}`;
+}
 
 // Statt der Einladung: Info, dass der Samstag ein Feiertag ist und die
 // Ausgabe ausfällt (deutsch, ukrainisch, kroatisch/serbisch wie die Einladung).
@@ -390,17 +400,11 @@ Deno.serve(async (req) => {
   }
 
   // Fällt der Ausgabetag auf einen Feiertag, gibt es keine Ausgabe: statt der
-  // Einladung geht eine Info an alle. Der zweite Lauf der Woche überspringt
-  // das, sobald die Info vollständig verschickt ist (Marker in "mail_runs").
-  // Bei einem Teilfehler wiederholt er den ganzen Versand.
+  // Einladung geht eine Info an alle. Wer sie in dieser Periode schon hat
+  // (Marker in "mail_runs"), wird vom zweiten Lauf der Woche übersprungen.
   if (isHoliday(saturday)) {
-    const { data: schonInformiert, error: runError } = await withRetry('Versandstatus laden', () =>
-      supabase
-        .from('mail_runs')
-        .select('job')
-        .eq('job', JOB_NAME)
-        .eq('period_start', periodStart)
-        .maybeSingle()
+    const { data: markerRows, error: runError } = await withRetry('Versandstatus laden', () =>
+      supabase.from('mail_runs').select('job').eq('period_start', periodStart)
     );
 
     if (runError) {
@@ -408,29 +412,28 @@ Deno.serve(async (req) => {
       return new Response(JSON.stringify({ error: runError.message }), { status: 500 });
     }
 
+    const informiert = new Set((markerRows ?? []).map((r) => r.job as string));
+    const pending = (clients ?? []).filter((c) => !informiert.has(holidayMarkerJob(c.nummer)));
     const date = saturday.toISOString().slice(0, 10);
 
-    if (schonInformiert) {
+    if (pending.length === 0) {
       return new Response(JSON.stringify({ skipped: 'holiday notice already sent', date }), {
         headers: { 'Content-Type': 'application/json' }
       });
     }
 
     let noticesSent = 0;
-    for (const c of clients ?? []) {
+    for (const c of pending) {
       if (await sendHolidayNotice(c as Client, saturday)) {
         noticesSent++;
-      }
-    }
-
-    const noticesFailed = (clients?.length ?? 0) - noticesSent;
-
-    if (noticesFailed === 0) {
-      const { error: markError } = await withRetry('Versandstatus speichern', () =>
-        supabase.from('mail_runs').insert({ job: JOB_NAME, period_start: periodStart })
-      );
-      if (markError) {
-        console.error('Konnte den Versandstatus nicht speichern:', markError);
+        const { error: markError } = await withRetry('Versandstatus speichern', () =>
+          supabase
+            .from('mail_runs')
+            .insert({ job: holidayMarkerJob(c.nummer), period_start: periodStart })
+        );
+        if (markError) {
+          console.error(`Konnte den Versandstatus für Familie ${c.nummer} nicht speichern:`, markError);
+        }
       }
     }
 
@@ -438,8 +441,9 @@ Deno.serve(async (req) => {
       JSON.stringify({
         holiday: date,
         noticesSent,
-        noticesFailed,
-        completed: noticesFailed === 0
+        noticesFailed: pending.length - noticesSent,
+        alreadyNotified: (clients?.length ?? 0) - pending.length,
+        completed: noticesSent === pending.length
       }),
       { headers: { 'Content-Type': 'application/json' } }
     );

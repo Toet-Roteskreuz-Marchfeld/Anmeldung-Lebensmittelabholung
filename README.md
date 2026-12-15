@@ -381,10 +381,10 @@ browserübergreifend.
    Danach Webseite und beide Edge Functions neu hochladen.
 
    Ebenfalls danach `supabase/sql/003-mail-runs.sql` ausführen: Es legt die
-   Tabelle `mail_runs` an, in der beide Functions vermerken, dass die
-   Zusammenfassung bzw. die Feiertags-Info einer Periode vollständig
-   verschickt wurde (Voraussetzung für den zweiten wöchentlichen Cron-Lauf,
-   siehe "Automatisierung").
+   Tabelle `mail_runs` an, in der beide Functions pro Empfänger und Periode
+   vermerken, dass eine Mail erfolgreich verschickt wurde (Zusammenfassung,
+   Listen-Link bzw. Feiertags-Info). Voraussetzung für den zweiten
+   wöchentlichen Cron-Lauf, siehe "Automatisierung".
 
 4. Unter **Authentication → Users** einen Admin-Account per "Add user"
    anlegen (E-Mail + Passwort). Damit meldet man sich später in
@@ -498,8 +498,8 @@ werden.
    -- fängt einen ausgefallenen ersten ab (z. B. wegen einer Störung bei
    -- Supabase) und tut sonst nichts: send-weekly-invites lädt nur Klienten
    -- ein, die in der Periode noch keine Einladung haben, send-summary
-   -- verschickt nur, wenn die Tabelle mail_runs noch keinen Eintrag für die
-   -- Periode hat. Beim Einspielen auf eine bestehende Installation erst die
+   -- schickt nur an Empfänger ohne Eintrag in der Tabelle mail_runs (ein
+   -- Eintrag pro Empfänger und Periode). Beim Einspielen auf eine bestehende Installation erst die
    -- neuen Functions deployen und dann den Zeitplan umstellen, z. B. mit
    -- `select cron.alter_job((select jobid from cron.job where jobname = 'send-summary'), schedule := '30 7,8 * * 6');`
 
@@ -662,8 +662,10 @@ fallen nie auf einen Samstag) und schicken dann statt der normalen Mails
 eine Info, dass die Ausgabe entfällt und wann die nächste ist:
 `send-weekly-invites` am Montag an alle Klienten mit E-Mail,
 `send-summary` am Samstag an Organisatoren und Listen-Betrachter (ohne
-Listen-Links). Der zweite Lauf überspringt das, sobald die Info vollständig
-verschickt ist. Sonstige Ausfalltage wie Karsamstag, Heiligabend oder
+Listen-Links). Auch hier hat jeder Empfänger einen eigenen Marker in
+`mail_runs`: der zweite Lauf schickt nur an die, die noch nichts bekommen
+haben. Eine falsch eingetragene Adresse betrifft so nur sich selbst, alle
+anderen bekommen nichts doppelt. Sonstige Ausfalltage wie Karsamstag, Heiligabend oder
 Silvester sind nicht erfasst.
 
 ## Datenschutz

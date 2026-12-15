@@ -2,7 +2,8 @@
 // "Automatisierung"). pg_cron läuft in UTC; der erste Aufruf um 07:30 UTC
 // kommt bewusst ohne Sommer-/Winterzeit-Ausgleich an: um 9:30 Uhr im Sommer
 // und um 8:30 Uhr im Winter. Ein zweiter Aufruf um 08:30 UTC fängt einen
-// ausgefallenen oder unvollständigen ersten ab (Marker in "mail_runs"). Ist
+// ausgefallenen oder unvollständigen ersten ab (pro Empfänger ein Marker in
+// "mail_runs": nur wer noch nichts bekommen hat, wird beliefert). Ist
 // der Samstag ein Feiertag, geht statt der Zusammenfassung eine kurze Info
 // "Ausgabe entfällt" an alle Empfänger. Fasst die Einladungen der aktuellen Ausgabeperiode
 // zusammen - wer zugesagt, abgesagt oder noch nicht geantwortet hat - und
@@ -139,7 +140,10 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function sendMail(to: string, subject: string, html: string): Promise<boolean> {
+async function sendMail(rawTo: string, subject: string, html: string): Promise<boolean> {
+  // Ein Leerzeichen am Ende der gespeicherten Adresse würde Resend ablehnen.
+  const to = rawTo.trim();
+
   // Gleicher Schlüssel für alle Versuche dieser Mail: kam ein Versuch trotz
   // Fehlermeldung doch an, verschickt Resend sie kein zweites Mal.
   const idempotencyKey = crypto.randomUUID();
@@ -301,17 +305,35 @@ function nextOutputSaturday(saturday: Date): Date {
   return next;
 }
 
-// Name dieses Laufs in der Tabelle "mail_runs".
-const JOB_NAME = 'send-summary';
+// Pro Empfänger und Periode trägt die Function nach dem erfolgreichen Versand
+// einen Marker in "mail_runs" ein (job = "send-summary:<art>:<adresse>"). Der
+// zweite Lauf der Woche schickt nur an Empfänger ohne Marker: ein
+// fehlgeschlagener oder falsch eingetragener Empfänger betrifft so niemanden
+// sonst, und niemand bekommt etwas doppelt.
+const JOB_PREFIX = 'send-summary';
 
-// Vermerkt, dass für die Periode alles verschickt ist (der zweite Lauf der
-// Woche überspringt dann).
-async function markRunDone(periodStart: string) {
+function markerJob(kind: string, email: string) {
+  return `${JOB_PREFIX}:${kind}:${email.toLowerCase()}`;
+}
+
+async function loadSentMarkers(periodStart: string) {
+  const { data, error } = await withRetry('Versandstatus laden', () =>
+    supabase.from('mail_runs').select('job').eq('period_start', periodStart)
+  );
+
+  const sent = new Set(
+    (data ?? []).map((r) => r.job as string).filter((job) => job.startsWith(`${JOB_PREFIX}:`))
+  );
+
+  return { sent, error };
+}
+
+async function markSent(job: string, periodStart: string) {
   const { error } = await withRetry('Versandstatus speichern', () =>
-    supabase.from('mail_runs').insert({ job: JOB_NAME, period_start: periodStart })
+    supabase.from('mail_runs').insert({ job, period_start: periodStart })
   );
   if (error) {
-    console.error('Konnte den Versandstatus nicht speichern:', error);
+    console.error(`Konnte den Versandstatus für ${job} nicht speichern:`, error);
   }
 }
 
@@ -360,29 +382,18 @@ Deno.serve(async (req) => {
     return new Response(JSON.stringify({ error: periodStartError.message }), { status: 500 });
   }
 
-  // Der Cron startet die Function pro Woche zweimal (siehe README). Ist für
-  // diese Periode schon alles verschickt, tut der zweite Lauf nichts.
-  const { data: schonVersendet, error: runError } = await withRetry('Versandstatus laden', () =>
-    supabase
-      .from('mail_runs')
-      .select('job')
-      .eq('job', JOB_NAME)
-      .eq('period_start', periodStart)
-      .maybeSingle()
-  );
+  // Der Cron startet die Function pro Woche zweimal (siehe README). Empfänger,
+  // die in dieser Periode schon etwas bekommen haben (Marker in "mail_runs"),
+  // werden übersprungen: der zweite Lauf holt so nur nach, was beim ersten
+  // fehlgeschlagen ist.
+  const { sent: sentMarkers, error: runError } = await loadSentMarkers(periodStart);
 
   if (runError) {
     console.error('Fehler beim Laden des Versandstatus:', runError);
     return new Response(JSON.stringify({ error: runError.message }), { status: 500 });
   }
 
-  if (schonVersendet) {
-    return new Response(JSON.stringify({ skipped: 'already sent' }), {
-      headers: { 'Content-Type': 'application/json' }
-    });
-  }
-
-  const { data: recipients, error: recipientsError } = await withRetry('Empfänger laden', () =>
+  const { data: recipientRows, error: recipientsError } = await withRetry('Empfänger laden', () =>
     supabase.from('mail_recipients').select('email, kind')
   );
 
@@ -391,14 +402,34 @@ Deno.serve(async (req) => {
     return new Response(JSON.stringify({ error: recipientsError.message }), { status: 500 });
   }
 
-  const organizers = (recipients ?? []).filter((r) => r.kind === 'organizer');
-  const listViewers = (recipients ?? []).filter((r) => r.kind === 'list_viewer');
+  // Adressen von Leerzeichen befreien (sonst lehnt Resend sie ab).
+  const recipients = (recipientRows ?? [])
+    .map((r) => ({ kind: r.kind as string, email: String(r.email).trim() }))
+    .filter((r) => r.email.length > 0);
+  const organizers = recipients.filter((r) => r.kind === 'organizer');
+  const listViewers = recipients.filter((r) => r.kind === 'list_viewer');
 
   // Fällt der Ausgabetag (heute, Samstag) auf einen Feiertag, gibt es keine
   // Ausgabe und keine Ausgabeliste: statt der Zusammenfassung und der Links
-  // geht eine kurze Info an alle Empfänger. Bei einem Teilfehler gibt es
-  // keinen Marker, der zweite Lauf wiederholt dann den ganzen Versand.
+  // geht eine kurze Info an alle Empfänger (jede Adresse nur einmal, auch
+  // wenn sie Organisator und Listen-Betrachter ist).
   if (isHoliday(saturday)) {
+    const holidayEmails = new Map<string, string>();
+    for (const r of [...organizers, ...listViewers]) {
+      holidayEmails.set(r.email.toLowerCase(), r.email);
+    }
+
+    const pending = [...holidayEmails.values()].filter(
+      (email) => !sentMarkers.has(markerJob('holiday', email))
+    );
+    const date = saturday.toISOString().slice(0, 10);
+
+    if (pending.length === 0) {
+      return new Response(JSON.stringify({ skipped: 'holiday notice already sent', date }), {
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+
     const de = formatSaturday(saturday);
     const html = `
       <p>Am <strong>${de}</strong> ist Feiertag. Die Tafel-Ausgabe fällt daher <strong>aus</strong>,
@@ -406,28 +437,37 @@ Deno.serve(async (req) => {
       <p>Die nächste Ausgabe ist am <strong>${formatSaturday(nextOutputSaturday(saturday))}</strong>.</p>
     `;
 
-    const everyone = [...organizers, ...listViewers];
     let noticesSent = 0;
-    for (const r of everyone) {
-      if (await sendMail(r.email, `Tafel-Ausgabe am ${de} entfällt (Feiertag)`, html)) {
+    for (const email of pending) {
+      if (await sendMail(email, `Tafel-Ausgabe am ${de} entfällt (Feiertag)`, html)) {
         noticesSent++;
+        await markSent(markerJob('holiday', email), periodStart);
       }
-    }
-
-    const noticesFailed = everyone.length - noticesSent;
-    if (noticesFailed === 0) {
-      await markRunDone(periodStart);
     }
 
     return new Response(
       JSON.stringify({
-        holiday: saturday.toISOString().slice(0, 10),
+        holiday: date,
         noticesSent,
-        noticesFailed,
-        completed: noticesFailed === 0
+        noticesFailed: pending.length - noticesSent,
+        alreadySent: holidayEmails.size - pending.length,
+        completed: noticesSent === pending.length
       }),
       { headers: { 'Content-Type': 'application/json' } }
     );
+  }
+
+  const pendingOrganizers = organizers.filter(
+    (r) => !sentMarkers.has(markerJob('organizer', r.email))
+  );
+  const pendingListViewers = listViewers.filter(
+    (r) => !sentMarkers.has(markerJob('list_viewer', r.email))
+  );
+
+  if (pendingOrganizers.length === 0 && pendingListViewers.length === 0) {
+    return new Response(JSON.stringify({ skipped: 'already sent' }), {
+      headers: { 'Content-Type': 'application/json' }
+    });
   }
 
   const [{ data: invites, error: invitesError }, { data: clients, error: clientsError }] =
@@ -492,7 +532,7 @@ Deno.serve(async (req) => {
 
   // Bewusst nacheinander statt parallel (siehe sendMail).
   let organizerMailsSent = 0;
-  for (const r of organizers) {
+  for (const r of pendingOrganizers) {
     const ok = await sendMail(
       r.email,
       `Ausgabeliste ${dateLabel}: ${kommt.length} Zusagen`,
@@ -500,11 +540,12 @@ Deno.serve(async (req) => {
     );
     if (ok) {
       organizerMailsSent++;
+      await markSent(markerJob('organizer', r.email), periodStart);
     }
   }
 
   let listViewerMailsSent = 0;
-  for (const r of listViewers) {
+  for (const r of pendingListViewers) {
     const { data: tokenRow, error: tokenError } = await withRetry(
       `Listen-Token ${r.email}`,
       () => supabase.from('list_view_tokens').insert({ email: r.email }).select('token').single()
@@ -524,17 +565,8 @@ Deno.serve(async (req) => {
 
     if (await sendMail(r.email, `Ausgabeliste ${dateLabel}`, html)) {
       listViewerMailsSent++;
+      await markSent(markerJob('list_viewer', r.email), periodStart);
     }
-  }
-
-  // Nur bei vollständigem Erfolg als erledigt markieren. Ist etwas
-  // fehlgeschlagen, wiederholt der zweite Lauf den ganzen Versand; Empfänger,
-  // die schon etwas bekommen haben, erhalten dann die Mail ein zweites Mal.
-  const completed =
-    organizerMailsSent === organizers.length && listViewerMailsSent === listViewers.length;
-
-  if (completed) {
-    await markRunDone(periodStart);
   }
 
   return new Response(
@@ -543,10 +575,14 @@ Deno.serve(async (req) => {
       kommtNicht: kommtNicht.length,
       offen: offen.length,
       organizerMailsSent,
-      organizerMailsFailed: organizers.length - organizerMailsSent,
+      organizerMailsFailed: pendingOrganizers.length - organizerMailsSent,
       listViewerMailsSent,
-      listViewerMailsFailed: listViewers.length - listViewerMailsSent,
-      completed
+      listViewerMailsFailed: pendingListViewers.length - listViewerMailsSent,
+      alreadySent:
+        organizers.length - pendingOrganizers.length + (listViewers.length - pendingListViewers.length),
+      completed:
+        organizerMailsSent === pendingOrganizers.length &&
+        listViewerMailsSent === pendingListViewers.length
     }),
     { headers: { 'Content-Type': 'application/json' } }
   );

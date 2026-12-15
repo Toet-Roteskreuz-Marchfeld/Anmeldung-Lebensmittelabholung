@@ -3,11 +3,14 @@
 -- Beide Edge Functions werden pro Woche zweimal aufgerufen (07:30 und
 -- 08:30 UTC). Der zweite Lauf soll nur nachholen, was beim ersten
 -- fehlgeschlagen ist. Die normalen Einladungen erkennt send-weekly-invites
--- an der Tabelle "invites". Für alles andere (die Zusammenfassung von
--- send-summary und die Feiertags-Info beider Functions) legen die Functions
--- nach vollständigem Versand einen Eintrag in "mail_runs" an und
--- überspringen den Lauf, wenn für die aktuelle Periode schon einer
--- existiert.
+-- an der Tabelle "invites". Für alles andere (die Zusammenfassung und die
+-- Listen-Links von send-summary sowie die Feiertags-Info beider Functions)
+-- legen die Functions nach jedem erfolgreichen Versand einen Eintrag pro
+-- Empfänger und Periode an: job = "<function>:<art>:<empfänger>", z. B.
+-- "send-summary:organizer:name@example.com" oder
+-- "send-weekly-invites:holiday:111". Der zweite Lauf schickt nur an
+-- Empfänger ohne Eintrag, ein fehlgeschlagener oder falsch eingetragener
+-- Empfänger betrifft so niemanden sonst.
 
 create table if not exists mail_runs (
   job text not null,
